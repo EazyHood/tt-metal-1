@@ -16,7 +16,11 @@ Covers:
   - Program-cache hash correctness: distinct shifts produce distinct programs
   - Optional output memory_config parameter (sharded → interleaved and vice versa)
   - COL_MAJOR shard orientation (HEIGHT / WIDTH / BLOCK, including genuinely 2D core grids)
+  - Core grids with spare cores (HEIGHT / WIDTH / BLOCK), at and away from (0, 0), also on a program-cache hit
+  - Program-cache hits when the cores differ in runtime-arg count (spare cores or DRAM banks, uneven transfer counts)
 """
+
+import zlib
 
 import pytest
 import torch
@@ -588,9 +592,10 @@ def test_roll_col_major_height_sharded(device, shape, sh, sw, shifts, dims, layo
 # HEIGHT/WIDTH + COL_MAJOR only diverge once the grid is genuinely 2D. These tests pin the
 # shard -> core map for each sharded layout: HEIGHT on a multi-row grid used to gather whole shards
 # from the wrong core, WIDTH used to index past the end of the per-core transfer table and segfault
-# inside the program factory, and BLOCK — the one layout whose shard grid matches its core grid —
-# was and stays correct. The map itself is layout-independent, but each case is run untilized and
-# tilized so a regression in the surrounding cell_h/cell_w and row-pitch arithmetic is caught too.
+# inside the program factory, and BLOCK on a core grid that matches its shard grid was and stays
+# correct (a core grid with spare cores is covered by test_roll_block_sharded_spare_cores). The map
+# itself is layout-independent, but each case is run untilized and tilized so a regression in the
+# surrounding cell_h/cell_w and row-pitch arithmetic is caught too.
 
 
 @pytest.mark.parametrize("grid_x,grid_y", [(8, 2), (2, 8), (4, 4)])
@@ -708,6 +713,196 @@ def test_roll_block_sharded_orientations(
         dims=dims,
         layout=layout,
         dtype=dtype,
+    )
+
+
+# ─── Core grids with spare cores ─────────────────────────────────────────────
+
+# A shard spec may name more cores than the tensor has shards. HEIGHT/WIDTH_SHARDED put shard i on the
+# i-th core of the grid, walked row-wise for ROW_MAJOR and column-wise for COL_MAJOR, so the spare
+# cores trail the walk. BLOCK_SHARDED, built from a legacy shard spec as here, first trims the core
+# grid to the shard grid and lays shard (r, c) on core (x0 + c, y0 + r) for ROW_MAJOR and
+# (x0 + r, y0 + c) for COL_MAJOR. With more than one shard row, a spare core column (ROW_MAJOR) or row
+# (COL_MAJOR) then leaves cores without a shard in the middle of that walk, and the gather has to take
+# each shard's core from the buffer's placement. A spare core in the other direction trails the walk,
+# like the HEIGHT/WIDTH ones.
+#
+# A core without a shard copies nothing, so it needs fewer runtime args than the cores that do, and so
+# does the worker of a spare bank in a DRAM shard grid. The program stores the same number for every
+# core, which a program-cache hit has to allow for, so each case below runs twice.
+
+
+def run_roll_on_core_grid(
+    device, tensor_layout, orientation, grid_start, grid_size, shape, sh, sw, layout, shifts, dims, dram=False
+):
+    """Roll on the core grid `grid_size` (x by y) at `grid_start`, compared bit for bit, shard by shard.
+
+    Unlike `run_roll_exact`, the grid need not start at (0, 0) and every call gets its own data: with
+    one fill per shape, a shard the op never writes could still hold the answer of an earlier call.
+    The roll runs twice on freshly allocated tensors: the second call is a program-cache hit that has
+    to find the shards of the new input and output on the same cores. With `dram` the tensor is
+    DRAM-sharded and the grid is a row of banks (x is the bank id).
+    """
+    (x0, y0), (grid_x, grid_y) = grid_start, grid_size
+    compute_grid = device.compute_with_storage_grid_size()
+    if x0 + grid_x > compute_grid.x or y0 + grid_y > compute_grid.y:
+        pytest.skip(f"Device grid ({compute_grid.x}x{compute_grid.y}) too small for {grid_x}x{grid_y} at {grid_start}")
+    spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + grid_x - 1, y0 + grid_y - 1))}),
+        (sh, sw),
+        orientation,
+    )
+    mem_config = ttnn.MemoryConfig(tensor_layout, ttnn.BufferType.DRAM if dram else ttnn.BufferType.L1, spec)
+    case = f"{tensor_layout}{orientation}{grid_start}{grid_size}{shape}{layout}{shifts}{dims}{dram}"
+
+    def roll_once(call):
+        # Multiples of 1/8 in [-32, 32) are exact in bfloat16, so a correct roll matches bit for bit.
+        torch.manual_seed(zlib.crc32(f"{case}{call}".encode()))
+        torch_input = (torch.randint(-256, 256, shape) / 8).to(torch.bfloat16)
+        ttnn_input = ttnn.from_torch(
+            torch_input, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=mem_config
+        )
+
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        try:
+            ttnn_output = ttnn.roll(ttnn_input, shifts, dims)
+        finally:
+            captured = ttnn.graph.end_graph_capture()
+        device_ops = [n for n in ttnn.graph.extract_calltrace(captured) if n.endswith("DeviceOperation")]
+        assert device_ops and set(device_ops) == {"RollDeviceOperation"}, f"expected the native roll, got {device_ops}"
+        assert ttnn_output.memory_config() == mem_config, f"got {ttnn_output.memory_config()} vs {mem_config}"
+
+        # Shards cut the tensor as a 2D grid of all the rows (every dim but the last flattened) by the width.
+        got = ttnn.to_torch(ttnn_output.cpu()).float().reshape(-1, shape[-1])
+        ref = torch.roll(torch_input, shifts, dims).float().reshape(-1, shape[-1])
+        # Compare shard by shard, so a failure names the shards (and so the cores) that went wrong.
+        wrong = {}
+        for r in range(ref.shape[0] // sh):
+            for c in range(ref.shape[1] // sw):
+                rows, cols = slice(r * sh, (r + 1) * sh), slice(c * sw, (c + 1) * sw)
+                n_wrong = int((got[rows, cols] != ref[rows, cols]).sum())
+                if n_wrong:
+                    wrong[(r, c)] = n_wrong
+        assert not wrong, (
+            f"wrong values per shard (row, col), out of {sh * sw}: {wrong}\n"
+            f"  {call} call, {tensor_layout} {orientation}, grid {grid_x}x{grid_y} at {grid_start}\n"
+            f"  shape={shape} shard=({sh}, {sw}) {layout} shifts={shifts} dims={dims}"
+        )
+
+    roll_once("first")
+    # Shift the allocator so the second call's input and output land at different addresses.
+    keep = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), layout=layout, device=device, memory_config=mem_config
+    )
+    entries = device.num_program_cache_entries()
+    roll_once("second")
+    assert device.num_program_cache_entries() == entries, "second roll should reuse the cached program"
+    ttnn.deallocate(keep)
+
+
+@pytest.mark.parametrize("grid_start", [(0, 0), (2, 1)], ids=["at_0_0", "at_2_1"])
+@pytest.mark.parametrize(
+    "orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR], ids=["row_major", "col_major"]
+)
+@pytest.mark.parametrize(
+    "spare_x,spare_y",
+    [(0, 0), (1, 0), (0, 1), (1, 1)],
+    ids=["exact_grid", "spare_col", "spare_row", "spare_col_and_row"],
+)
+@pytest.mark.parametrize(
+    "layout,shifts,dims",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, [5], [3]),  # last dim: every row crosses into the next shard column
+        (ttnn.ROW_MAJOR_LAYOUT, [7], [2]),  # height dim: rows cross into the next shard row
+        (ttnn.TILE_LAYOUT, [32], [3]),
+        (ttnn.TILE_LAYOUT, [32], [2]),
+    ],
+    ids=["rm_w", "rm_h", "tile_w", "tile_h"],
+)
+def test_roll_block_sharded_spare_cores(device, grid_start, orientation, spare_x, spare_y, layout, shifts, dims):
+    """BLOCK_SHARDED [1, 1, 64, 96] in 2x3 shards, on the core grid the shards fill plus spare cores."""
+    shape, sh, sw = [1, 1, 64, 96], 32, 32
+    n_rows, n_cols = shape[2] // sh, shape[3] // sw
+    # ROW_MAJOR lays the shard columns along x, COL_MAJOR along y.
+    fit_x, fit_y = (n_cols, n_rows) if orientation == ttnn.ShardOrientation.ROW_MAJOR else (n_rows, n_cols)
+    run_roll_on_core_grid(
+        device,
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        orientation,
+        grid_start,
+        (fit_x + spare_x, fit_y + spare_y),
+        shape,
+        sh,
+        sw,
+        layout,
+        shifts,
+        dims,
+    )
+
+
+@pytest.mark.parametrize(
+    "orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR], ids=["row_major", "col_major"]
+)
+@pytest.mark.parametrize(
+    "tensor_layout,shape,layout,shifts,dims",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 128, 32], ttnn.ROW_MAJOR_LAYOUT, [7], [2]),
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 128, 32], ttnn.TILE_LAYOUT, [32], [2]),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, [1, 1, 32, 128], ttnn.ROW_MAJOR_LAYOUT, [5], [3]),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, [1, 1, 32, 128], ttnn.TILE_LAYOUT, [32], [3]),
+    ],
+    ids=["height_rm", "height_tile", "width_rm", "width_tile"],
+)
+def test_roll_height_width_sharded_spare_cores(device, orientation, tensor_layout, shape, layout, shifts, dims):
+    """HEIGHT/WIDTH_SHARDED, 4 shards of [32, 32] on a 3x2 core grid at (2, 1): two spare cores trail the walk."""
+    run_roll_on_core_grid(device, tensor_layout, orientation, (2, 1), (3, 2), shape, 32, 32, layout, shifts, dims)
+
+
+@pytest.mark.parametrize(
+    "tensor_layout,grid_size,shape",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (3, 1), [2, 1, 48, 32]),
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (2, 3), [2, 1, 48, 64]),
+    ],
+    ids=["height", "block"],
+)
+def test_roll_program_cache_uneven_transfer_counts(device, tensor_layout, grid_size, shape):
+    """[32, 32] shards that fill their core grid, rolled along dim 2 of a batch of two 48-row tensors.
+
+    The middle row of shards straddles the two batch entries and takes four transfers where the other
+    rows take two, so the cores differ in runtime-arg count without any spare core.
+    """
+    orientation = ttnn.ShardOrientation.ROW_MAJOR
+    run_roll_on_core_grid(
+        device, tensor_layout, orientation, (0, 0), grid_size, shape, 32, 32, ttnn.ROW_MAJOR_LAYOUT, [5], [2]
+    )
+
+
+@pytest.mark.parametrize("first_bank", [0, 1], ids=["at_bank_0", "at_bank_1"])
+@pytest.mark.parametrize(
+    "shape,sh,sw,layout,shifts,dims",
+    [
+        ([1, 1, 8, 16], 2, 16, ttnn.ROW_MAJOR_LAYOUT, [2], [2]),  # mode 2: full-shard staging
+        ([1, 1, 128, 64], 32, 64, ttnn.TILE_LAYOUT, [32], [2]),  # mode 1: per-tile transfers
+    ],
+    ids=["rm", "tile"],
+)
+def test_roll_dram_sharded_spare_bank(device, shape, sh, sw, layout, shifts, dims, first_bank):
+    """DRAM HEIGHT_SHARDED, 4 shards on a shard grid of 5 banks: the worker of the last bank has no shard."""
+    orientation = ttnn.ShardOrientation.ROW_MAJOR
+    run_roll_on_core_grid(
+        device,
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        orientation,
+        (first_bank, 0),
+        (5, 1),
+        shape,
+        sh,
+        sw,
+        layout,
+        shifts,
+        dims,
+        dram=True,
     )
 
 
