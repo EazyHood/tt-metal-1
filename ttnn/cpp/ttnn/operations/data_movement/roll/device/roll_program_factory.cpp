@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -205,16 +206,56 @@ RollPlan compute_roll_plan(
         return sr * n_shard_cols + sc;
     };
 
-    // tt_metal places shard i on `corerange_to_cores(grid, n, row_wise=(orientation == ROW_MAJOR))[i]`,
+    // HEIGHT/WIDTH_SHARDED place shard i on `corerange_to_cores(grid, n, row_wise=(orientation == ROW_MAJOR))[i]`,
     // i.e. (gx = i % grid_cols, gy = i / grid_cols) for ROW_MAJOR and (gx = i / grid_rows,
     // gy = i % grid_rows) for COL_MAJOR. all_transfers, physical_cores and the per-core arg loop all
     // enumerate the grid y-outer, x-inner (c = gy * grid_cols + gx), which makes ROW_MAJOR the
-    // identity and COL_MAJOR a transpose. Conflating the two is only harmless when the shard grid
-    // happens to match the core grid (BLOCK_SHARDED); for HEIGHT/WIDTH it picks the wrong core.
-    auto shard_to_core = [&](uint32_t idx) -> uint32_t {
+    // identity and COL_MAJOR a transpose. The DRAM modes pair every shard with a worker core along the
+    // same walk, whatever the layout.
+    auto linear_shard_to_core = [&](uint32_t idx) -> uint32_t {
         return row_major_orient ? idx : (idx % grid_rows) * grid_cols + idx / grid_rows;
     };
-    // Inverse of shard_to_core: which shard the core at enumeration index c owns.
+    // A BLOCK_SHARDED buffer (GRID_2D shard distribution) trims the core grid to the shard grid before
+    // walking it (`compute_core_list` in tt_metal/impl/buffers/buffer_distribution_spec.cpp), so with
+    // more than one shard row and a spare core column (ROW_MAJOR) or row (COL_MAJOR) the linear walk
+    // above lands on the wrong cores. L1 mode reads and writes the shards in place, so it takes each
+    // shard's core from the buffer's own placement. DRAM mode addresses shards by bank id, so there the
+    // core only picks the worker that does the copy and the linear walk is kept.
+    std::vector<uint32_t> shard_core(n_shard_rows * n_shard_cols);
+    if (is_dram) {
+        for (uint32_t idx = 0; idx < shard_core.size(); idx++) {
+            shard_core[idx] = linear_shard_to_core(idx);
+        }
+    } else {
+        const std::vector<CoreCoord> cores_with_shards = get_optimal_worker_cores_for_sharded_tensor(output);
+        TT_FATAL(
+            cores_with_shards.size() == shard_core.size(),
+            "Native sharded roll: tensor spans {} shards but its buffer holds shards on {} cores",
+            shard_core.size(),
+            cores_with_shards.size());
+        // Input shard i is read from the core that holds output shard i: ttnn::roll gives the output the
+        // input's memory config, so the two tensors place their shards alike.
+        TT_FATAL(
+            get_optimal_worker_cores_for_sharded_tensor(input) == cores_with_shards,
+            "Native sharded roll in L1 requires the input and the output to hold their shards on the same cores "
+            "(input core grid {}, output core grid {})",
+            in_ss.grid.str(),
+            out_ss.grid.str());
+        for (uint32_t idx = 0; idx < shard_core.size(); idx++) {
+            const CoreCoord& core = cores_with_shards[idx];
+            TT_FATAL(
+                grid_range.contains(core),
+                "Native sharded roll: shard {} sits on core ({}, {}), outside the core grid {}",
+                idx,
+                core.x,
+                core.y,
+                grid_range.str());
+            shard_core[idx] = static_cast<uint32_t>(
+                (core.y - grid_range.start_coord.y) * grid_cols + (core.x - grid_range.start_coord.x));
+        }
+    }
+    auto shard_to_core = [&](uint32_t idx) -> uint32_t { return shard_core[idx]; };
+    // Inverse of linear_shard_to_core: which shard the core at enumeration index c owns (DRAM modes).
     auto core_to_shard = [&](uint32_t c) -> uint32_t {
         return row_major_orient ? c : (c % grid_cols) * grid_rows + c / grid_cols;
     };
@@ -509,6 +550,19 @@ RollPlan compute_roll_plan(
         plan.per_core_args.emplace_back(logical, std::move(args));
     }
 
+    // Pad every core's args with zeros up to the longest list. Cores take different numbers of transfers
+    // (one that holds no shard takes none), but the program pads each core's args up to the longest list
+    // in its kernel group (Kernel::set_runtime_args_count, #36049), and that is the count
+    // override_runtime_arguments finds on a cache hit. The reader stops at its transfer counts and never
+    // reads the padding.
+    size_t num_args = 0;
+    for (const auto& [core, args] : plan.per_core_args) {
+        num_args = std::max(num_args, args.size());
+    }
+    for (auto& [core, args] : plan.per_core_args) {
+        args.resize(num_args, 0);
+    }
+
     return plan;
 }
 
@@ -615,8 +669,10 @@ void RollShardedProgramFactory::override_runtime_arguments(
     const RollPlan plan = compute_roll_plan(operation_attributes, tensor_args, tensor_return_value);
     for (const auto& [core, args] : plan.per_core_args) {
         auto& a = tt::tt_metal::GetRuntimeArgs(program, 0, core);
-        // The arg count encodes the transfer count, which padded_shape fixes and the hash keys on, so a
-        // mismatch means the key stopped matching the program -- never silently write a prefix.
+        // Every core carries the plan's longest arg list (see compute_roll_plan). Its length is fixed by
+        // what the hash keys on (the input's padded shape and layout, shift, dim and the output memory
+        // config), so a mismatch means the key stopped matching the program -- never silently write a
+        // prefix.
         TT_FATAL(
             a.size() == args.size(),
             "roll cache hit on core ({}, {}) expected {} runtime args, cached program has {}",
